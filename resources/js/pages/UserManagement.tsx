@@ -536,6 +536,7 @@ export default function UserManagement({ users = [], filters }: UserManagementPr
                         </div>
                     )}
                 </div>
+                
 
                 {isModalOpen && (
                     <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
