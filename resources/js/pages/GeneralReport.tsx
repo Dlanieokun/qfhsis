@@ -45,6 +45,7 @@ interface ReportFilters {
 interface ReportProps {
     filters: ReportFilters;
     demographics: { total_profiles: number; male_count: number; female_count: number };
+    bhw_users: { id: number; name: string; barangays: string; total_profiles: number }[];
     maternal_stats: { total_tracked: number; adolescent_pregnancies: number; normal_bmi: number };
     child_stats?: { total_infants: number; fully_immunized: number; exclusive_breastfeeding: number };
     fp_stats: { total_clients: number; new_acceptors: number };
@@ -193,6 +194,7 @@ async function fetchJSON<T>(path: string): Promise<T> {
 export default function GeneralReport({
     filters,
     demographics,
+    bhw_users,
     maternal_stats,
     child_stats,
     fp_stats,
@@ -673,6 +675,23 @@ export default function GeneralReport({
                             <StatRow label="Total profiles" value={demographics.total_profiles} />
                             <StatRow label="Male" value={demographics.male_count} />
                             <StatRow label="Female" value={demographics.female_count} />
+
+                            <div className="mt-3 pt-3 border-t border-slate-100">
+                                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                                    BHW users ({bhw_users.length})
+                                </p>
+                                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                                    {bhw_users.length === 0 && (
+                                        <p className="text-xs text-slate-400">No BHW users assigned to this area.</p>
+                                    )}
+                                    {bhw_users.map((u) => (
+                                        <div key={u.id} className="flex items-center justify-between gap-3 text-sm">
+                                            <span className="truncate text-slate-700" title={u.barangays}>{u.name}</span>
+                                            <span className="shrink-0 font-semibold text-slate-900 tabular-nums">{u.total_profiles}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
                         </ReportCard>
 
                         {!isBHW && (

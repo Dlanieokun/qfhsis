@@ -320,8 +320,8 @@ class PhoReportController extends Controller
             };
 
             // ── Nutritional Status (from MaternalCareRecord.bmiStatus) ──────────
-            // Additional condition: Prenatal8AncRecord.visit8Date within the period.
-            if (!empty($record->bmiStatus) && $inPeriod($record->prenatal8Anc?->visit8Date)) {
+            // Additional condition: Prenatal8AncRecord.visit1Date within the period.
+            if (!empty($record->bmiStatus) && $inPeriod($record->prenatal8Anc?->visit1Date)) {
                 $bump($prenatal, 'nutritionAssessed');
                 if ($this->contains($record->bmiStatus, 'normal')) {
                     $bump($prenatal, 'nutritionNormal');

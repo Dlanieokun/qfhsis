@@ -628,6 +628,12 @@ class SyncController extends Controller
                         $isNewInsert = !empty($record['newInsert']);
                         unset($record['newInsert']);
 
+                        // Attribute newly registered household profiles to the user who
+                        // uploaded them, so the General Report can count profiles per BHW.
+                        if ($dbTableName === 'household_profiles' && $isNewInsert && $request->user()) {
+                            $record['registered_by_user_id'] = $request->user()->id;
+                        }
+
                         $pkValue = $record[$jsonPkName];
 
                         // --- NEW: Vital Statistics & Morbidity column translation ---

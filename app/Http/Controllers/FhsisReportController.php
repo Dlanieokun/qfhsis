@@ -17,6 +17,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 use PhpOffice\PhpSpreadsheet\IOFactory;
+use App\Support\XlsxStreamWriter;
 
 class FhsisReportController extends Controller
 {
@@ -79,6 +80,7 @@ class FhsisReportController extends Controller
 
         // ── Safe defaults (keeps frontend rendering clean when tables are empty) ──
         $demographics              = ['total_profiles' => 0, 'male_count' => 0, 'female_count' => 0];
+        $bhwUsers                  = [];
         $maternal_stats            = ['total_tracked' => 0, 'adolescent_pregnancies' => 0, 'normal_bmi' => 0];
         $child_stats               = ['total_infants' => 0, 'fully_immunized' => 0, 'exclusive_breastfeeding' => 0];
         $fp_stats                  = ['total_clients' => 0, 'new_acceptors' => 0];
@@ -124,6 +126,46 @@ class FhsisReportController extends Controller
             $demographics['total_profiles'] = (clone $profileQuery)->count();
             $demographics['male_count']     = (clone $profileQuery)->where('sex', 'Male')->count();
             $demographics['female_count']   = (clone $profileQuery)->where('sex', 'Female')->count();
+
+            // ── 1b. BHW users assigned to the selected area, with profiles they registered ──
+            $profileCounts = (clone $profileQuery)
+                ->whereNotNull('registered_by_user_id')
+                ->selectRaw('registered_by_user_id, COUNT(*) as total')
+                ->groupBy('registered_by_user_id')
+                ->pluck('total', 'registered_by_user_id');
+
+            $bhwUsers = DB::table('users')
+                ->where('role', 'BHW')
+                ->where('status', 'Active')
+                ->get(['id', 'name', 'barangay', 'municipality', 'province', 'region'])
+                ->filter(function ($user) use ($address) {
+                    // Assignment must match every selected address level.
+                    foreach (['region', 'province', 'municipality'] as $level) {
+                        if (isset($address[$level]) && strcasecmp((string) $user->$level, (string) $address[$level]) !== 0) {
+                            return false;
+                        }
+                    }
+                    if (isset($address['barangay'])) {
+                        $assigned = json_decode((string) $user->barangay, true);
+                        $assigned = is_array($assigned) ? $assigned : [(string) $user->barangay];
+                        if (!in_array($address['barangay'], $assigned, true)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                })
+                ->map(function ($user) use ($profileCounts) {
+                    $barangays = json_decode((string) $user->barangay, true);
+                    return [
+                        'id'             => $user->id,
+                        'name'           => $user->name,
+                        'barangays'      => is_array($barangays) ? implode(', ', $barangays) : (string) $user->barangay,
+                        'total_profiles' => (int) ($profileCounts[$user->id] ?? 0),
+                    ];
+                })
+                ->sortByDesc('total_profiles')
+                ->values()
+                ->all();
 
             // ── 2. Maternal Care ──────────────────────────────────────────────
             if (Schema::hasTable('maternal_care_records')) {
@@ -322,6 +364,7 @@ class FhsisReportController extends Controller
                 'barangay'     => $barangay,
             ],
             'demographics'              => $demographics,
+            'bhw_users'                 => $bhwUsers,
             'maternal_stats'            => $maternal_stats,
             'child_stats'               => $child_stats,
             'fp_stats'                  => $fp_stats,
@@ -350,22 +393,22 @@ class FhsisReportController extends Controller
      */
     public function export(Request $request)
     {
+        // Streams the workbook to disk one row at a time (XlsxStreamWriter), so memory
+        // stays flat no matter how many household profiles are exported.
+        set_time_limit(300);
+
         $year = $request->input('year', date('Y'));
         $barangay = $request->input('barangay', 'All');
         $section = $request->input('section', 'all');
 
-        $spreadsheet = new Spreadsheet();
-        $sheet = $spreadsheet->getActiveSheet();
-        $sheet->setShowGridlines(true);
-
         /*
         |--------------------------------------------------------------------------
-        | 1. MAIN SHEET HEADER TITLE BLOCK
+        | 1. TITLE + FILENAME
         |--------------------------------------------------------------------------
         */
         $titleText = 'HOUSEHOLD PROFILING FORM';
         $filenamePrefix = 'HOUSEHOLD_PROFILING_FORM';
-        
+
         if ($section === 'fp') {
             $titleText = 'FAMILY PLANNING INDICATOR REPORT';
             $filenamePrefix = 'FAMILY_PLANNING_REPORT';
@@ -380,112 +423,147 @@ class FhsisReportController extends Controller
             $filenamePrefix = 'CHILD_HEALTH_REPORT';
         }
 
-        $sheet->mergeCells('A1:AC1');
-        $sheet->setCellValue('A1', $titleText);
-        $sheet->getStyle('A1')->applyFromArray([
-            'font' => ['bold' => true, 'size' => 16, 'name' => 'Arial'],
-            'alignment' => ['horizontal' => Alignment::HORIZONTAL_CENTER, 'vertical' => Alignment::VERTICAL_CENTER]
-        ]);
-        $sheet->getRowDimension(1)->setRowHeight(35);
+        $finalFilename = "{$filenamePrefix}_{$year}_{$barangay}.xlsx";
+        $savePath = storage_path("app/{$finalFilename}");
+
+        $widths = [
+            'A' => 16, 'B' => 16, 'C' => 16, 'D' => 14, 'E' => 8,  'F' => 13, 'G' => 12, 'H' => 16,
+            'I' => 13, 'J' => 14, 'K' => 12, 'L' => 13, 'M' => 10, 'N' => 12, 'O' => 10, 'P' => 8,
+            'Q' => 9,  'R' => 8,  'S' => 9,  'T' => 8,  'U' => 9,  'V' => 8,  'W' => 9,  'X' => 15,
+            'Y' => 16, 'Z' => 12, 'AA' => 12, 'AB' => 12, 'AC' => 12,
+        ];
+
+        $writer = new XlsxStreamWriter($widths);
+
+        $TITLE = XlsxStreamWriter::STYLE_TITLE;
+        $META_BOLD = XlsxStreamWriter::STYLE_META_BOLD;
+        $META = XlsxStreamWriter::STYLE_META;
+        $META_SMALL = XlsxStreamWriter::STYLE_META_SMALL;
+        $META_SMALL_BOLD = XlsxStreamWriter::STYLE_META_SMALL_BOLD;
+        $HEADER = XlsxStreamWriter::STYLE_HEADER;
+        $DATA_C = XlsxStreamWriter::STYLE_DATA_CENTER;
+        $DATA_L = XlsxStreamWriter::STYLE_DATA_LEFT;
+        $NOTE = XlsxStreamWriter::STYLE_NOTE;
 
         /*
         |--------------------------------------------------------------------------
-        | 2. TOP METADATA CONTEXT MATRIX (Rows 3 - 9)
+        | 2. TOP BLOCK (rows 1-13)
+        |   Only 13 rows, so this part is collected in memory and written first.
         |--------------------------------------------------------------------------
         */
-        // Left Metadata Segment
-        $sheet->setCellValue('A3', 'Municipality/City/District: Baybay City');
-        $sheet->setCellValue('A5', 'Province: Leyte');
-        $sheet->setCellValue('A7', 'Sitio/Purok: All');
-        $sheet->setCellValue('A8', 'Barangay: ' . $barangay);
-        $sheet->setCellValue('A9', 'Reporting Year: ' . $year);
-        $sheet->getStyle('A3:A9')->getFont()->setBold(true)->setSize(10)->setName('Arial');
+        $top = [];
 
-        // Middle Metadata Segment
-        $sheet->setCellValue('I3', 'Prepared by: Electronic System Automated Export');
-        $sheet->setCellValue('I5', 'Reviewed/Verified by: Health Station Supervisor');
-        $sheet->setCellValue('I7', 'Report Type Context:');
-        $sheet->setCellValue('I8', strtoupper($section) . ' Extract Pipeline');
-        $sheet->getStyle('I3:I8')->getFont()->setSize(10)->setName('Arial');
+        // Single cell: $put('A3', 'text', STYLE)
+        $put = function (string $ref, ?string $value, int $style) use (&$top) {
+            [$letter, $row] = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::coordinateFromString($ref);
+            $top[$row][$letter] = [$value, $style];
+        };
 
-        // Checkbox Placeholders
-        $sheet->setCellValue('P3', '[ ] IP Household');
-        $sheet->setCellValue('P5', '[ ] Non-IP Household');
-        $sheet->setCellValue('S3', '[ ] NHTS 4Ps');
-        $sheet->setCellValue('S4', '[ ] NHTS Non-4Ps');
-        $sheet->getStyle('P3:S5')->getFont()->setSize(10)->setName('Arial');
+        // Merged range: anchor holds the value, the rest are empty but styled (for borders).
+        $merge = function (string $range, ?string $value, int $style) use (&$top, $writer) {
+            [$first, $last] = explode(':', $range);
+            [$c1, $r1] = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::coordinateFromString($first);
+            [$c2, $r2] = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::coordinateFromString($last);
+            $i1 = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString($c1);
+            $i2 = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString($c2);
 
-        // Environmental Health Data block
-        $sheet->mergeCells('V3:Y3')->setCellValue('V3', 'Environmental Health Data Summary');
-        $sheet->setCellValue('V4', 'Type of Water Source: System Monitored');
-        $sheet->setCellValue('V6', 'Type of Toilet Facility: System Monitored');
-        $sheet->getStyle('V3')->getFont()->setBold(true);
-        $sheet->getStyle('V3:V6')->getFont()->setSize(9)->setName('Arial');
+            for ($r = $r1; $r <= $r2; $r++) {
+                for ($i = $i1; $i <= $i2; $i++) {
+                    $letter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($i);
+                    $isAnchor = ($r === $r1 && $i === $i1);
+                    $top[$r][$letter] = [$isAnchor ? $value : null, $style];
+                }
+            }
 
-        // Date Info
-        $sheet->mergeCells('AA3:AC3')->setCellValue('AA3', 'Generation Timeline Info');
-        $sheet->setCellValue('AA4', 'Date Exported: ' . date('m/d/Y'));
-        $sheet->getStyle('AA3')->getFont()->setBold(true);
-        $sheet->getStyle('AA3:AA4')->getFont()->setSize(9)->setName('Arial');
+            $writer->addMerge($range);
+        };
+
+        $merge('A1:AC1', $titleText, $TITLE);
+
+        // Left metadata
+        // Location and year come from the active filters.
+        $municipality = $request->input('municipality') ?: '—';
+        $province = $request->input('province') ?: '—';
+
+        $put('A3', 'Municipality/City/District: ' . $municipality, $META_BOLD);
+        $put('A5', 'Province: ' . $province, $META_BOLD);
+        $put('A7', 'Sitio/Purok: All', $META_BOLD);
+        $put('A8', 'Barangay: ' . $barangay, $META_BOLD);
+        $put('A9', 'Reporting Year: ' . $year, $META_BOLD);
+
+        // Middle metadata
+        $put('I3', 'Prepared by: Electronic System Automated Export', $META);
+        $put('I5', 'Reviewed/Verified by: Health Station Supervisor', $META);
+        $put('I7', 'Report Type Context:', $META);
+        $put('I8', strtoupper($section) . ' Extract Pipeline', $META);
+
+        // Checkbox placeholders
+        $put('P3', '[ ] IP Household', $META);
+        $put('P5', '[ ] Non-IP Household', $META);
+        $put('S3', '[ ] NHTS 4Ps', $META);
+        $put('S4', '[ ] NHTS Non-4Ps', $META);
+
+        // Environmental health block + date info
+        $merge('V3:Y3', 'Environmental Health Data Summary', $META_SMALL_BOLD);
+        $put('V4', 'Type of Water Source: System Monitored', $META_SMALL);
+        $put('V6', 'Type of Toilet Facility: System Monitored', $META_SMALL);
+        $merge('AA3:AC3', 'Generation Timeline Info', $META_SMALL_BOLD);
+        $put('AA4', 'Date Exported: ' . date('m/d/Y'), $META_SMALL);
+
+        // Nested multi-tier table headers (rows 11-13)
+        $merge('A11:C12', "Name of Household Members\n\n(Last Name, First Name, Middle Name)", $HEADER);
+        $merge('D11:D13', "Relationship to\nHH Head", $HEADER);
+        $merge('E11:E13', 'Sex', $HEADER);
+        $merge('F11:F13', "Date of\nBirth\n(mm/dd/yyyy)", $HEADER);
+        $merge('G11:G13', 'Civil Status', $HEADER);
+        $merge('H11:H13', "Philhealth\nID Number", $HEADER);
+        $merge('I11:I13', "Membership\nType", $HEADER);
+        $merge('J11:J13', "Philhealth\nCategory", $HEADER);
+        $merge('K11:K13', "Medical\nHistory", $HEADER);
+        $merge('L11:L13', "Last Menstrual\nPeriod (LMP)", $HEADER);
+
+        $merge('M11:O11', 'Women of Reproductive Age (WRA)', $HEADER);
+        $merge('M12:M13', "Using FP\nMethod?", $HEADER);
+        $merge('N12:N13', 'Method Used', $HEADER);
+        $merge('O12:O13', 'FP Status', $HEADER);
+
+        $merge('P11:W11', 'Classification by Age/Health Risk Group', $HEADER);
+        $merge('P12:Q12', '1st Quarter', $HEADER);
+        $put('P13', 'Age', $HEADER);
+        $put('Q13', 'Class', $HEADER);
+        $merge('R12:S12', '2nd Quarter', $HEADER);
+        $put('R13', 'Age', $HEADER);
+        $put('S13', 'Class', $HEADER);
+        $merge('T12:U12', '3rd Quarter', $HEADER);
+        $put('T13', 'Age', $HEADER);
+        $put('U13', 'Class', $HEADER);
+        $merge('V12:W12', '4th Quarter', $HEADER);
+        $put('V13', 'Age', $HEADER);
+        $put('W13', 'Class', $HEADER);
+
+        $merge('X11:X13', "Educational\nAttainment", $HEADER);
+        $merge('Y11:Y13', 'Religion', $HEADER);
+        $merge('Z11:AC13', 'Remarks / Environmental Health Meta Summary', $HEADER);
+
+        $put('A13', 'Last Name', $HEADER);
+        $put('B13', 'First Name', $HEADER);
+        $put('C13', 'Middle Name', $HEADER);
+
+        $heights = [1 => 35, 11 => 30, 12 => 25, 13 => 22];
+        for ($r = 1; $r <= 13; $r++) {
+            if (isset($top[$r])) {
+                $writer->writeRow($r, $top[$r], $heights[$r] ?? null);
+            }
+        }
+        unset($top);
 
         /*
         |--------------------------------------------------------------------------
-        | 3. NESTED MULTI-TIER TABLE HEADERS (Rows 11 - 13)
+        | 3. DATA ROWS (row 14+), streamed from the database
         |--------------------------------------------------------------------------
         */
-        $sheet->mergeCells('A11:C12')->setCellValue('A11', "Name of Household Members\n\n(Last Name, First Name, Middle Name)");
-        $sheet->mergeCells('D11:D13')->setCellValue('D11', "Relationship to\nHH Head");
-        $sheet->mergeCells('E11:E13')->setCellValue('E11', 'Sex');
-        $sheet->mergeCells('F11:F13')->setCellValue('F11', "Date of\nBirth\n(mm/dd/yyyy)");
-        $sheet->mergeCells('G11:G13')->setCellValue('G11', "Civil Status");
-        $sheet->mergeCells('H11:H13')->setCellValue('H11', "Philhealth\nID Number");
-        $sheet->mergeCells('I11:I13')->setCellValue('I11', "Membership\nType");
-        $sheet->mergeCells('J11:J13')->setCellValue('J11', "Philhealth\nCategory");
-        $sheet->mergeCells('K11:K13')->setCellValue('K11', "Medical\nHistory");
-        $sheet->mergeCells('L11:L13')->setCellValue('L11', "Last Menstrual\nPeriod (LMP)");
-        
-        $sheet->mergeCells('M11:O11')->setCellValue('M11', 'Women of Reproductive Age (WRA)');
-        $sheet->mergeCells('M12:M13')->setCellValue('M12', "Using FP\nMethod?");
-        $sheet->mergeCells('N12:N13')->setCellValue('N12', 'Method Used');
-        $sheet->mergeCells('O12:O13')->setCellValue('O12', 'FP Status');
-
-        $sheet->mergeCells('P11:W11')->setCellValue('P11', 'Classification by Age/Health Risk Group');
-        $sheet->mergeCells('P12:Q12')->setCellValue('P12', '1st Quarter');
-        $sheet->setCellValue('P13', 'Age')->setCellValue('Q13', 'Class');
-        $sheet->mergeCells('R12:S12')->setCellValue('R12', '2nd Quarter');
-        $sheet->setCellValue('R13', 'Age')->setCellValue('S13', 'Class');
-        $sheet->mergeCells('T12:U12')->setCellValue('T12', '3rd Quarter');
-        $sheet->setCellValue('T13', 'Age')->setCellValue('U13', 'Class');
-        $sheet->mergeCells('V12:W12')->setCellValue('V12', '4th Quarter');
-        $sheet->setCellValue('V13', 'Age')->setCellValue('W13', 'Class');
-
-        $sheet->mergeCells('X11:X13')->setCellValue('X11', "Educational\nAttainment");
-        $sheet->mergeCells('Y11:Y13')->setCellValue('Y11', 'Religion');
-        $sheet->mergeCells('Z11:AC13')->setCellValue('Z11', 'Remarks / Environmental Health Meta Summary');
-
-        $sheet->setCellValue('A13', 'Last Name')->setCellValue('B13', 'First Name')->setCellValue('C13', 'Middle Name');
-
-        // Apply Layout Styles across Header Block
-        $sheet->getStyle('A11:AC13')->applyFromArray([
-            'font' => ['bold' => true, 'size' => 9, 'name' => 'Arial'],
-            'alignment' => ['horizontal' => Alignment::HORIZONTAL_CENTER, 'vertical' => Alignment::VERTICAL_CENTER, 'wrapText' => true],
-            'fill' => [
-                'fillType' => \PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID,
-                'startColor' => ['rgb' => 'E2E8F0'] // Slate fill matching layout schema
-            ]
-        ]);
-        
-        $sheet->getRowDimension(11)->setRowHeight(30);
-        $sheet->getRowDimension(12)->setRowHeight(25);
-        $sheet->getRowDimension(13)->setRowHeight(22);
-
-        /*
-        |--------------------------------------------------------------------------
-        | 4. DATABASE QUERIES WITH LEFT-JOIN ACTION POOL
-        |--------------------------------------------------------------------------
-        */
-        $profiles = DB::table('household_profiles')
-        ->leftJoin('classification_metrics', 'household_profiles.id', '=', 'classification_metrics.profile_id')
+        $profilesQuery = DB::table('household_profiles')
+            ->leftJoin('classification_metrics', 'household_profiles.id', '=', 'classification_metrics.profile_id')
             ->select(
                 'household_profiles.*',
                 'classification_metrics.q1_age',
@@ -496,116 +574,97 @@ class FhsisReportController extends Controller
                 'classification_metrics.q3_class',
                 'classification_metrics.q4_age',
                 'classification_metrics.q4_class'
-            )
-            // ->when($barangay !== 'All', function($q) use ($barangay) {
-            //     return $q->where('household_profiles.barangay', $barangay);
-            // })
-            // ->whereYear('household_profiles.created_at', $year)
-            ->get();
+            );
 
-        /*
-        |--------------------------------------------------------------------------
-        | 5. ROW POPULATION LOOP (Row 14+)
-        |--------------------------------------------------------------------------
-        */
+        // Same address filters the General Report uses (names as stored in household_profiles).
+        $addressFilters = array_filter([
+            'region'       => $request->input('region'),
+            'province'     => $request->input('province'),
+            'municipality' => $request->input('municipality'),
+            'barangay'     => $barangay,
+        ], fn ($v) => $v !== null && $v !== '' && $v !== 'All');
+
+        foreach ($addressFilters as $column => $value) {
+            $profilesQuery->where("household_profiles.{$column}", $value);
+        }
+
+        $profiles = $profilesQuery->cursor();
+
         $currentRow = 14;
+        $hasRows = false;
 
         foreach ($profiles as $profile) {
-            $sheet->setCellValue('A' . $currentRow, strtoupper($profile->memberLastName ?? ''));
-            $sheet->setCellValue('B' . $currentRow, strtoupper($profile->memberFirstName ?? ''));
-            $sheet->setCellValue('C' . $currentRow, strtoupper($profile->memberMiddleName ?? ''));
-            $sheet->setCellValue('D' . $currentRow, $profile->relationship ?? '');
-            $sheet->setCellValue('E' . $currentRow, $profile->sex ?? '');
-            $sheet->setCellValue('F' . $currentRow, $profile->dob ?? '');
-            $sheet->setCellValue('G' . $currentRow, $profile->socioStatus ?? '—'); 
-            $sheet->setCellValue('H' . $currentRow, $profile->philhealthId ?? '');
-            $sheet->setCellValue('I' . $currentRow, $profile->philType ?? '');
-            $sheet->setCellValue('J' . $currentRow, $profile->philCategory ?? '');
-            
-            // Format medical histories safely
+            $hasRows = true;
+
+            // Medical history
             $medHistory = [];
             if (!empty($profile->hpn) && $profile->hpn == 1) { $medHistory[] = 'HPN'; }
             if (!empty($profile->dm) && $profile->dm == 1) { $medHistory[] = 'DM'; }
             if (!empty($profile->tb) && $profile->tb == 1) { $medHistory[] = 'TB'; }
-            $sheet->setCellValue('K' . $currentRow, implode(', ', $medHistory));
-            
-            $sheet->setCellValue('L' . $currentRow, ''); // LMP
-            
-            // Family Planning Status Metrics Mapping
+
+            // Family planning
             $isUsingFp = (!empty($profile->fpMethod) && $profile->fpMethod == 1) ? 'Y' : 'N';
-            $sheet->setCellValue('M' . $currentRow, $isUsingFp);
-            $sheet->setCellValue('N' . $currentRow, $profile->fpMethodUsed ?? '');
-            $sheet->setCellValue('O' . $currentRow, ($isUsingFp === 'Y') ? 'CU' : ''); 
 
-            // Left Joined Age Matrix Data Items
-            $sheet->setCellValue('P' . $currentRow, $profile->q1_age ?? '');
-            $sheet->setCellValue('Q' . $currentRow, $profile->q1_class ?? '');
-            $sheet->setCellValue('R' . $currentRow, $profile->q2_age ?? '');
-            $sheet->setCellValue('S' . $currentRow, $profile->q2_class ?? '');
-            $sheet->setCellValue('T' . $currentRow, $profile->q3_age ?? '');
-            $sheet->setCellValue('U' . $currentRow, $profile->q3_class ?? '');
-            $sheet->setCellValue('V' . $currentRow, $profile->q4_age ?? '');
-            $sheet->setCellValue('W' . $currentRow, $profile->q4_class ?? '');
-            
-            $sheet->setCellValue('X' . $currentRow, $profile->education ?? '');
-            $sheet->setCellValue('Y' . $currentRow, $profile->religion ?? '');
-            
-            // Unified Summary Field
-            $sheet->mergeCells("Z{$currentRow}:AC{$currentRow}");
-            $metaRemarks = "HH: " . ($profile->hhNumber ?? 'N/A') . " | Water: " . ($profile->waterSource ?? 'N/A') . " | Latrine: " . ($profile->toiletType ?? 'N/A');
-            $sheet->setCellValue('Z' . $currentRow, $metaRemarks);
+            $metaRemarks = 'HH: ' . ($profile->hhNumber ?? 'N/A')
+                . ' | Water: ' . ($profile->waterSource ?? 'N/A')
+                . ' | Latrine: ' . ($profile->toiletType ?? 'N/A');
 
-            $sheet->getRowDimension($currentRow)->setRowHeight(24);
+            $writer->writeRow($currentRow, [
+                'A'  => [strtoupper($profile->memberLastName ?? ''), $DATA_C],
+                'B'  => [strtoupper($profile->memberFirstName ?? ''), $DATA_C],
+                'C'  => [strtoupper($profile->memberMiddleName ?? ''), $DATA_C],
+                'D'  => [$profile->relationship ?? '', $DATA_C],
+                'E'  => [$profile->sex ?? '', $DATA_C],
+                'F'  => [$profile->dob ?? '', $DATA_C],
+                'G'  => [$profile->socioStatus ?? '—', $DATA_C],
+                'H'  => [$profile->philhealthId ?? '', $DATA_C],
+                'I'  => [$profile->philType ?? '', $DATA_C],
+                'J'  => [$profile->philCategory ?? '', $DATA_C],
+                'K'  => [implode(', ', $medHistory), $DATA_C],
+                'L'  => ['', $DATA_C], // LMP
+                'M'  => [$isUsingFp, $DATA_C],
+                'N'  => [$profile->fpMethodUsed ?? '', $DATA_C],
+                'O'  => [$isUsingFp === 'Y' ? 'CU' : '', $DATA_C],
+                'P'  => [$profile->q1_age ?? '', $DATA_C],
+                'Q'  => [$profile->q1_class ?? '', $DATA_C],
+                'R'  => [$profile->q2_age ?? '', $DATA_C],
+                'S'  => [$profile->q2_class ?? '', $DATA_C],
+                'T'  => [$profile->q3_age ?? '', $DATA_C],
+                'U'  => [$profile->q3_class ?? '', $DATA_C],
+                'V'  => [$profile->q4_age ?? '', $DATA_C],
+                'W'  => [$profile->q4_class ?? '', $DATA_C],
+                'X'  => [$profile->education ?? '', $DATA_L],
+                'Y'  => [$profile->religion ?? '', $DATA_L],
+                'Z'  => [$metaRemarks, $DATA_L],
+                'AA' => [null, $DATA_L],
+                'AB' => [null, $DATA_L],
+                'AC' => [null, $DATA_L],
+            ], 24);
+
+            $writer->addMerge("Z{$currentRow}:AC{$currentRow}");
             $currentRow++;
         }
 
-        // Add blank row template placeholders if payload dataset is empty
-        if ($profiles->isEmpty()) {
-            $sheet->mergeCells("A{$currentRow}:AC{$currentRow}");
-            $sheet->setCellValue('A' . $currentRow, 'No household profiling datasets found matching current filter configuration metrics.');
-            $sheet->getStyle('A' . $currentRow)->getFont()->setItalic(true);
-            $sheet->getStyle('A' . $currentRow)->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
-            $sheet->getRowDimension($currentRow)->setRowHeight(25);
-            $currentRow++;
+        // Placeholder row when nothing matches the filters
+        if (!$hasRows) {
+            $writer->writeRow($currentRow, [
+                'A' => ['No household profiling datasets found matching current filter configuration metrics.', $NOTE],
+            ], 25);
+            $writer->addMerge("A{$currentRow}:AC{$currentRow}");
         }
 
         /*
         |--------------------------------------------------------------------------
-        | 6. SIZING DEFINITIONS AND BORDER STYLING
+        | 4. FINALIZE + DOWNLOAD
         |--------------------------------------------------------------------------
         */
-        $lastRow = $currentRow - 1; 
-
-        $widths = [
-            'A' => 16, 'B' => 16, 'C' => 16, 'D' => 14, 'E' => 8,  'F' => 13, 'G' => 12, 'H' => 16, 
-            'I' => 13, 'J' => 14, 'K' => 12, 'L' => 13, 'M' => 10, 'N' => 12, 'O' => 10, 'P' => 8, 
-            'Q' => 9,  'R' => 8,  'S' => 9,  'T' => 8,  'U' => 9,  'V' => 8,  'W' => 9,  'X' => 15, 
-            'Y' => 16, 'Z' => 12, 'AA' => 12, 'AB' => 12, 'AC' => 12
-        ];
-        foreach ($widths as $col => $width) {
-            $sheet->getColumnDimension($col)->setWidth($width);
-        }
-
-        $sheet->getStyle("A14:AC{$lastRow}")->getAlignment()->setWrapText(true);
-        $sheet->getStyle("A14:W{$lastRow}")->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
-        $sheet->getStyle("A14:AC{$lastRow}")->getAlignment()->setVertical(Alignment::VERTICAL_CENTER);
-        $sheet->getStyle("A11:AC{$lastRow}")->getBorders()->getAllBorders()->setBorderStyle(Border::BORDER_THIN);
-
-        /*
-        |--------------------------------------------------------------------------
-        | 7. OUTBOUND FILE STREAM PIPELINE
-        |--------------------------------------------------------------------------
-        */
-        $finalFilename = "{$filenamePrefix}_{$year}_{$barangay}.xlsx";
-        $savePath = storage_path("app/{$finalFilename}");
-
-        $writer = new Xlsx($spreadsheet);
-        $writer->save($savePath);
+        $writer->finish($savePath);
 
         return response()->download($savePath, $finalFilename)->deleteFileAfterSend(true);
     }
 
    /**
+/**
      * Download Target Client List (TCL) for Family Planning Services
      */
     public function familyPlanningDownload(Request $request)

@@ -23,6 +23,15 @@ return [
     'version' => env('APP_VERSION', '1.0.0'),
 
     /*
+    | External link the mobile app downloads its update from. "{version}" is
+    | replaced with the version name. The file at that link must be identical
+    | to the APK uploaded here, or the app rejects it (checksum mismatch).
+    | Leave APK_DOWNLOAD_URL empty to serve the APK from this server.
+    */
+
+    'apk_download_url' => env('APK_DOWNLOAD_URL'),
+
+    /*
     |--------------------------------------------------------------------------
     | Application Environment
     |--------------------------------------------------------------------------

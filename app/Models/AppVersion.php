@@ -20,6 +20,12 @@ class AppVersion extends Model
 
     public function downloadUrl(): string
     {
+        $external = config('app.apk_download_url');
+
+        if ($external) {
+            return str_replace('{version}', rawurlencode($this->version_name), $external);
+        }
+
         return asset($this->file_path);
     }
 }
